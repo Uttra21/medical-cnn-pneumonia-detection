@@ -67,7 +67,7 @@
     <section class="card">
       <div id="drop" tabindex="0" role="button" aria-label="Choose a chest X-ray image">
         <strong>Drop a chest X-ray here</strong>
-        or click to choose a file
+        or click to choose a file<br><small>or copy an image and press Ctrl+V</small>
       </div>
       <input id="file" type="file" accept="image/*" hidden>
 
@@ -114,17 +114,23 @@ function updateLabels() {
 async function fetchWithProgress(url) {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+  // The server may compress the file, so content-length can be smaller than the
+  // bytes received. Collect chunks and use the header only for the progress bar.
   const total = Number(res.headers.get("content-length")) || 0;
-  if (!res.body || !total) return new Uint8Array(await res.arrayBuffer());
-  const reader = res.body.getReader(), buf = new Uint8Array(total);
+  if (!res.body) return new Uint8Array(await res.arrayBuffer());
+  const reader = res.body.getReader(), chunks = [];
   let got = 0;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    buf.set(value, got); got += value.length;
-    setProgress(got / total);
-    setStatus(`Downloading model… ${(got / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`);
+    chunks.push(value); got += value.length;
+    if (total) setProgress(Math.min(got / total, 0.99));
+    setStatus(`Downloading model… ${(got / 1e6).toFixed(0)} MB`);
   }
+  const buf = new Uint8Array(got);
+  let off = 0;
+  for (const c of chunks) { buf.set(c, off); off += c.length; }
+  setProgress(1);
   return buf;
 }
 
@@ -138,6 +144,7 @@ async function init() {
     $("thr").value = meta.threshold;
     updateLabels();
     setStatus("Model ready.");
+    if (pending) { const p = pending; pending = null; analyse(p); }
   } catch (e) {
     console.error(e);
     setStatus("Could not load the model: " + e.message);
@@ -199,8 +206,9 @@ function jet(v) {
   return [f(1.5 - Math.abs(4 * v - 3)), f(1.5 - Math.abs(4 * v - 2)), f(1.5 - Math.abs(4 * v - 1))].map((x) => Math.round(x * 255));
 }
 
+let pending = null;
 async function analyse(img) {
-  if (!session) return;
+  if (!session) { pending = img; setStatus("Model still loading; your image will be analysed when it is ready."); return; }
   setStatus("Analysing…");
   const t0 = performance.now();
   const out = await session.run({ input: toTensor(img) });
@@ -244,12 +252,52 @@ function render() {
   $("stage").replaceChildren(out);
 }
 
-function loadFile(file) {
-  if (!file || !file.type.startsWith("image/")) return;
-  const img = new Image();
-  img.onload = () => { lastImg = img; analyse(img); };
-  img.src = URL.createObjectURL(file);
+function showImageError(msg) {
+  setStatus(msg);
+  $("verdict").textContent = "Could not read that image";
+  $("verdict").className = "";
+  $("details").textContent = msg;
 }
+
+function loadBlob(blob) {
+  if (!blob) return showImageError("Nothing to load. Choose a file, drop one, or paste an image with Ctrl+V.");
+  if (blob.type && !blob.type.startsWith("image/"))
+    return showImageError(`That is a ${blob.type} file, not an image.`);
+  const img = new Image();
+  img.onload = () => { current = null; lastImg = img; analyse(img); };
+  img.onerror = () => showImageError("Your browser could not decode this image. Try saving it as JPG or PNG first.");
+  img.src = URL.createObjectURL(blob);
+}
+const loadFile = loadBlob;
+
+async function loadUrl(url) {
+  setStatus("Fetching dropped image…");
+  try {
+    const res = await fetch(url, { mode: "cors" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    loadBlob(await res.blob());
+  } catch (e) {
+    showImageError("That website does not allow its images to be loaded here. " +
+                   "Right-click the image, choose Copy image, then press Ctrl+V on this page, or save it and choose the file.");
+  }
+}
+
+function handleDrop(dt) {
+  const f = [...(dt.files || [])].find((x) => x.type.startsWith("image/")) || dt.files[0];
+  if (f) return loadBlob(f);
+  const html = dt.getData("text/html"), m = html && html.match(/<img[^>]+src=["']([^"']+)["']/i);
+  const url = (m && m[1]) || dt.getData("text/uri-list") || dt.getData("text/plain");
+  if (url && url.startsWith("data:image/")) return fetch(url).then((r) => r.blob()).then(loadBlob);
+  if (url && /^https?:/i.test(url)) return loadUrl(url.trim().split(/\s+/)[0]);
+  showImageError("Nothing usable was dropped. Save the image to your computer and drop or choose the file.");
+}
+
+document.addEventListener("paste", (e) => {
+  const item = [...(e.clipboardData?.items || [])].find((i) => i.type.startsWith("image/"));
+  if (item) { e.preventDefault(); loadBlob(item.getAsFile()); }
+});
+document.addEventListener("dragover", (e) => e.preventDefault());
+document.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); handleDrop(e.dataTransfer); });
 
 const drop = $("drop"), file = $("file");
 drop.onclick = () => file.click();
@@ -257,7 +305,6 @@ drop.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") file.click(); 
 file.onchange = () => loadFile(file.files[0]);
 drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
 drop.ondragleave = () => drop.classList.remove("over");
-drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); loadFile(e.dataTransfer.files[0]); };
 for (const id of ["thr", "alpha"]) $(id).oninput = () => { updateLabels(); render(); };
 $("showCam").onchange = render;
 
